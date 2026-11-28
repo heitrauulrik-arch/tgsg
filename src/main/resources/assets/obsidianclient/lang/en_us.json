@@ -1,0 +1,9 @@
+{
+  "key.obsidianclient.open": "Open Obsidian Client",
+  "key.obsidianclient.inspector": "Toggle Activity Inspector",
+  "key.obsidianclient.esp": "Toggle ESP",
+  "key.obsidianclient.chunkfinder": "Toggle Chunk Finder",
+  "key.obsidianclient.freecam": "Toggle Freecam",
+  "key.obsidianclient.blockesp": "Toggle Block ESP",
+  "key.obsidianclient.nametags": "Toggle Nametags"
+}

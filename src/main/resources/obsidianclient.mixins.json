@@ -1,0 +1,18 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.obsidian.client.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "ClientLevelMixin",
+    "ClientPacketListenerMixin",
+    "EntityMixin",
+    "GameRendererMixin",
+    "LivingEntityRendererMixin",
+    "MinecraftMixin",
+    "ProjectionBufferMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

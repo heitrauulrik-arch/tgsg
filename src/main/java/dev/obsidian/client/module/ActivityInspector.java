@@ -20,19 +20,32 @@ import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.phys.AABB;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Activity Inspector: automatischer Base-Finder.
@@ -81,7 +94,21 @@ public class ActivityInspector extends Module {
     private final BoolSetting crownFeedback = new BoolSetting("Chat-Feedback", true);
     private final IntSetting crownTimeout = new IntSetting("tpahere-Timeout", 20, 0, 120, 1, "Sekunde", "Sekunden");
 
+    // ---------------- Genauigkeit (Zusatz, aendert die Erkennung nicht) ----------------
+    private final BoolSetting showHeight = new BoolSetting("Fundhöhe zeigen", true);
+    private final BoolSetting findSources = new BoolSetting("Lichtquellen suchen", true);
+    private final IntSetting sourceLight = new IntSetting("Lichtquellen ab", 10, 1, 15, 1, "", "");
+
+    /** Lichtquellen-Suche: so viele Ticks nach dem Fund, dann alle 100 Ticks erneut. */
+    private static final int SOURCE_SCAN_DELAY = 20, SOURCE_RESCAN = 100;
+    private static final int MAX_PLATEAU = 4, MAX_SOURCES = 12;
+
     private final SkyLightTracker tracker = new SkyLightTracker();
+    /** Gefundene Lichtquellen je Fund-Chunk (Block-Positionen). */
+    private final Map<Long, long[]> sources = new HashMap<>();
+    private final Map<Long, Long> sourceScanDue = new HashMap<>();
+    private final Set<Long> sourcesAnnounced = new HashSet<>();
+    private long ticks = 0;
 
     // RTP-Zustand
     private boolean rtpRunning = false;
@@ -108,6 +135,7 @@ public class ActivityInspector extends Module {
                         + tracker.snapshotCount() + " geprüft", 0),
                 new ActionSetting("Markierungen", "Vergessen", () -> {
                     tracker.forgetMarkers();
+                    clearSources();
                     msg("Markierungen für diesen Server gelöscht.");
                 }))
                 .withNote("Box-Stil: Aussehen der Platte über einem erkannten Chunk. Deckkraft gilt für die "
@@ -121,6 +149,11 @@ public class ActivityInspector extends Module {
                 .withNote("Schickt die ausgewählten /rtp-Befehle der Reihe nach, mit der Verzögerung dazwischen. "
                         + "Auto-Reconnect: nach einem unerwarteten Verbindungsabbruch neu verbinden und weitermachen. "
                         + "Selbst trennen oder ein Base-Fund stoppen das RTP. Auch per Befehl: /artp start | stop | status."));
+        sections.add(new Section("Genauigkeit", showHeight, findSources, sourceLight)
+                .withNote("Zusatz zur Erkennung: Fundhöhe zeigt, in welchen 16 Blöcken Höhe die auffällige "
+                        + "Section liegt (Rahmen + Y-Angabe in Chat und Meldung). Lichtquellen suchen prüft dort "
+                        + "das Blocklicht und markiert Fackeln, Laternen usw. gelb – auch wenn der Server die "
+                        + "Blöcke selbst versteckt. Lava, Glühflechten u. Ä. werden ignoriert."));
         sections.add(new Section("Crown-Account", crownEnabled, crownName, crownFeedback, crownTimeout)
                 .withNote("Wenn aktiv, wird bei einem Base-Fund nicht getrennt: RTP stoppt sofort, nach 1 s (Chunk "
                         + "bestätigen, Position ruhig) geht /tpahere an den Crown-Account. Nach dem Timeout läuft "
@@ -213,8 +246,15 @@ public class ActivityInspector extends Module {
     protected void onDisable(Minecraft mc) {
         clearRecovery();
         tracker.clear();
+        clearSources();
         rtpRunning = false;
         resetCrownState();
+    }
+
+    private void clearSources() {
+        sources.clear();
+        sourceScanDue.clear();
+        sourcesAnnounced.clear();
     }
 
     private void resetCrownState() {
@@ -275,12 +315,15 @@ public class ActivityInspector extends Module {
     }
 
     public void onChunkUnload(LevelChunk chunk) {
-        ChunkPos pos = chunk.getPos();
-        tracker.onChunkUnloaded(ChunkPos.getX(pos.toLong()), ChunkPos.getZ(pos.toLong()));
+        long key = chunk.getPos().toLong();
+        tracker.onChunkUnloaded(ChunkPos.getX(key), ChunkPos.getZ(key));
+        sources.remove(key);
+        sourceScanDue.remove(key);
     }
 
     /** Neue Welt/Server: Cache leeren, Funde dieses Servers/dieser Dimension waehlen. */
     public void reset() {
+        clearSources();
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) tracker.disconnect();
         else tracker.sync(mc, mc.level);
@@ -379,8 +422,11 @@ public class ActivityInspector extends Module {
     public void onTick(Minecraft mc) {
         if (mc.level == null || mc.player == null) return;
 
+        ticks++;
         // 1. Licht-Pakete auswerten
         tracker.tick(mc, this::onChunkSpotted);
+        // 1b. In den Fund-Chunks nach Lichtquellen suchen (genauer Ort der Base)
+        if (findSources.get()) tickSourceScans(mc, mc.level);
 
         // 2. Crown-Ablauf
         if (crownEnabled.get()) {
@@ -447,8 +493,13 @@ public class ActivityInspector extends Module {
     private void onChunkSpotted(int cx, int cz) {
         Minecraft mc = Minecraft.getInstance();
         int x = (cx << 4) + 8, z = (cz << 4) + 8;
-        if (chatOnSpotted.get()) warn(showCoordinates.get() ? "Base erkannt: " + x + ", " + z : "Base erkannt");
-        if (toastOnSpotted.get()) Notifications.push("Activity Inspector: Base erkannt", x + ", " + z, Theme.BAD);
+        String height = "";
+        if (showHeight.get() && mc.level != null) {
+            int[] yr = SkyLightTracker.yRange(tracker.sectionMask(ChunkPos.asLong(cx, cz)), mc.level.getMinSectionY());
+            if (yr != null) height = " · Y " + yr[0] + " bis " + yr[1];
+        }
+        if (chatOnSpotted.get()) warn(showCoordinates.get() ? "Base erkannt: " + x + ", " + z + height : "Base erkannt");
+        if (toastOnSpotted.get()) Notifications.push("Activity Inspector: Base erkannt", x + ", " + z + height, Theme.BAD);
 
         clearRecovery();
         boolean wasRunning = rtpRunning;
@@ -479,6 +530,127 @@ public class ActivityInspector extends Module {
     @Override
     protected void onSettingsReset() {
         tracker.clear();
+        clearSources();
+    }
+
+    // ---------------- Lichtquellen in den Fund-Sections ----------------
+
+    /** Natuerliche Lichtquellen, die nicht auf eine Base hindeuten. */
+    private static final Set<Block> NATURAL_LIGHT = Set.of(
+            Blocks.MAGMA_BLOCK, Blocks.GLOW_LICHEN, Blocks.CAVE_VINES, Blocks.CAVE_VINES_PLANT,
+            Blocks.AMETHYST_CLUSTER, Blocks.LARGE_AMETHYST_BUD, Blocks.MEDIUM_AMETHYST_BUD, Blocks.SMALL_AMETHYST_BUD,
+            Blocks.SCULK_SENSOR, Blocks.CALIBRATED_SCULK_SENSOR, Blocks.SCULK_CATALYST, Blocks.BROWN_MUSHROOM,
+            Blocks.REDSTONE_ORE, Blocks.DEEPSLATE_REDSTONE_ORE, Blocks.FIRE, Blocks.SOUL_FIRE, Blocks.CRYING_OBSIDIAN,
+            Blocks.SEA_PICKLE, Blocks.TRIAL_SPAWNER, Blocks.VAULT, Blocks.LAVA);
+
+    private void tickSourceScans(Minecraft mc, ClientLevel level) {
+        if (mc.player == null || !tracker.hasRetainedMarkers()) return;
+        int pcx = (int) Math.floor(mc.player.getX()) >> 4, pcz = (int) Math.floor(mc.player.getZ()) >> 4;
+        long start = System.nanoTime();
+        for (long key : new ArrayList<>(tracker.markedKeys())) {
+            int cx = ChunkPos.getX(key), cz = ChunkPos.getZ(key);
+            if (Math.abs(cx - pcx) > RENDER_DISTANCE_CHUNKS || Math.abs(cz - pcz) > RENDER_DISTANCE_CHUNKS) continue;
+            if (!level.getChunkSource().hasChunk(cx, cz)) continue;
+            Long due = sourceScanDue.get(key);
+            if (due == null) {
+                sourceScanDue.put(key, ticks + SOURCE_SCAN_DELAY);
+                continue;
+            }
+            if (due > ticks) continue;
+            if (System.nanoTime() - start > 2_000_000L) break; // max. 2 ms pro Tick
+            sourceScanDue.put(key, ticks + SOURCE_RESCAN);
+            long mask = tracker.sectionMask(key);
+            if (mask == 0) continue;
+            long[] found = scanSources(level, cx, cz, mask, sourceLight.get());
+            sources.put(key, found);
+            if (found.length > 0 && sourcesAnnounced.add(key) && chatOnSpotted.get() && showCoordinates.get()) {
+                long best = found[0];
+                msg(found.length + (found.length == 1 ? " Lichtquelle" : " Lichtquellen") + " im Fund, hellste bei "
+                        + BlockPos.getX(best) + " " + BlockPos.getY(best) + " " + BlockPos.getZ(best));
+            }
+        }
+    }
+
+    /**
+     * Sucht im Blocklicht der auffaelligen Sections (und je einer darueber/darunter) nach Stellen,
+     * um die es dunkler wird. Grosse gleich helle Flaechen (Lava-Seen) und natuerliche Leuchtbloecke
+     * zaehlen nicht. Ergebnis: hellste zuerst.
+     */
+    static long[] scanSources(ClientLevel level, int cx, int cz, long mask, int minLevel) {
+        int minSec = level.getMinSectionY(), maxSec = level.getMaxSectionY();
+        TreeSet<Integer> secs = new TreeSet<>();
+        for (int i = 1; i < 64; i++) {
+            if ((mask >>> i & 1L) == 0) continue;
+            int sy = minSec + i - 1;
+            for (int d = -1; d <= 1; d++) {
+                int y = sy + d;
+                if (y >= minSec && y <= maxSec && y * 16 < SkyLightTracker.BASE_DETECT_CEILING_Y) secs.add(y);
+            }
+        }
+        LayerLightEventListener blockLight = level.getLightEngine().getLayerListener(LightLayer.BLOCK);
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        Map<Long, Integer> candidates = new HashMap<>();
+        for (int sy : secs) {
+            DataLayer dl = blockLight.getDataLayerData(SectionPos.of(cx, sy, cz));
+            if (dl == null || dl.isDefinitelyFilledWith(0)) continue;
+            for (int y = 0; y < 16; y++) {
+                int wy = (sy << 4) + y;
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        int v = dl.get(x, y, z);
+                        if (v < minLevel) continue;
+                        int wx = (cx << 4) + x, wz = (cz << 4) + z;
+                        if (!isLocalMax(level, mp, wx, wy, wz, v)) continue;
+                        candidates.put(BlockPos.asLong(wx, wy, wz), v);
+                    }
+                }
+            }
+        }
+        if (candidates.isEmpty()) return new long[0];
+
+        // Zusammenhaengende gleich helle Stellen = eine Quelle
+        List<long[]> found = new ArrayList<>(); // {pos, licht}
+        Set<Long> seen = new HashSet<>();
+        for (Map.Entry<Long, Integer> e : candidates.entrySet()) {
+            long first = e.getKey();
+            if (!seen.add(first)) continue;
+            int v = e.getValue();
+            int size = 0;
+            ArrayDeque<Long> queue = new ArrayDeque<>();
+            queue.add(first);
+            while (!queue.isEmpty() && size < 4096) {
+                long p = queue.poll();
+                size++;
+                int px = BlockPos.getX(p), py = BlockPos.getY(p), pz = BlockPos.getZ(p);
+                long[] nb = { BlockPos.asLong(px + 1, py, pz), BlockPos.asLong(px - 1, py, pz), BlockPos.asLong(px, py + 1, pz),
+                        BlockPos.asLong(px, py - 1, pz), BlockPos.asLong(px, py, pz + 1), BlockPos.asLong(px, py, pz - 1) };
+                for (long n : nb) {
+                    Integer nv = candidates.get(n);
+                    if (nv != null && nv == v && seen.add(n)) queue.add(n);
+                }
+            }
+            if (size > MAX_PLATEAU) continue; // Lava-See, Glowstone-Decke o. Ae.
+            mp.set(BlockPos.getX(first), BlockPos.getY(first), BlockPos.getZ(first));
+            BlockState state = level.getBlockState(mp);
+            if (!state.getFluidState().isEmpty()) continue;
+            if (state.getLightEmission() > 0 && NATURAL_LIGHT.contains(state.getBlock())) continue;
+            found.add(new long[] { first, v });
+        }
+        found.sort((a, b) -> Long.compare(b[1], a[1]));
+        int n = Math.min(MAX_SOURCES, found.size());
+        long[] out = new long[n];
+        for (int i = 0; i < n; i++) out[i] = found.get(i)[0];
+        return out;
+    }
+
+    /** Ist (x, y, z) mit Licht v eine Lichtquelle – also nirgends daneben heller? */
+    private static boolean isLocalMax(ClientLevel level, BlockPos.MutableBlockPos mp, int x, int y, int z, int v) {
+        if (level.getBrightness(LightLayer.BLOCK, mp.set(x + 1, y, z)) > v) return false;
+        if (level.getBrightness(LightLayer.BLOCK, mp.set(x - 1, y, z)) > v) return false;
+        if (level.getBrightness(LightLayer.BLOCK, mp.set(x, y + 1, z)) > v) return false;
+        if (level.getBrightness(LightLayer.BLOCK, mp.set(x, y - 1, z)) > v) return false;
+        if (level.getBrightness(LightLayer.BLOCK, mp.set(x, y, z + 1)) > v) return false;
+        return level.getBrightness(LightLayer.BLOCK, mp.set(x, y, z - 1)) <= v;
     }
 
     // ---------------- Zeichnen ----------------
@@ -505,6 +677,36 @@ public class ActivityInspector extends Module {
         int lineC = (lineA << 24) | MARK_RGB;
 
         proj.begin(g);
+        // Fundhoehe: Rahmen um die auffaelligen Sections (zusammenhaengende als ein Rahmen)
+        int minSec = mc.level.getMinSectionY();
+        if (showHeight.get()) {
+            int heightC = (Math.max(20, lineA * 3 / 5) << 24) | MARK_RGB;
+            for (long key : cells) {
+                long mask = tracker.sectionMask(key);
+                double x0 = ChunkPos.getX(key) * 16.0, z0 = ChunkPos.getZ(key) * 16.0;
+                for (int i = 1; i < 64; i++) {
+                    if ((mask >>> i & 1L) == 0) continue;
+                    int j = i;
+                    while (j + 1 < 64 && (mask >>> (j + 1) & 1L) != 0) j++;
+                    double y0 = (minSec + i - 1) * 16.0, y1 = (minSec + j - 1) * 16.0 + 16;
+                    proj.shape(g, new AABB(x0, y0, z0, x0 + 16, y1, z0 + 16), Projector.Shape.LINES, heightC, 0, 1);
+                    i = j;
+                }
+            }
+        }
+        // Lichtquellen (gelb)
+        if (findSources.get()) {
+            int srcLine = Theme.WARN, srcFill = Theme.withAlpha(Theme.WARN, 0.3f);
+            for (long key : cells) {
+                long[] src = sources.get(key);
+                if (src == null) continue;
+                for (long p : src) {
+                    int bx = BlockPos.getX(p), by = BlockPos.getY(p), bz = BlockPos.getZ(p);
+                    proj.shape(g, new AABB(bx + 0.2, by + 0.2, bz + 0.2, bx + 0.8, by + 0.8, bz + 0.8),
+                            Projector.Shape.BOTH, srcLine, srcFill, 1);
+                }
+            }
+        }
         if (boxStyle.index() == 1) {
             roundedPlates(cells, new PlateSink() {
                 @Override
@@ -524,6 +726,30 @@ public class ActivityInspector extends Module {
             }
         }
         proj.end(g);
+
+        // Kleines Schild ueber nahen Funden: Hoehe und Lichtquellen
+        if (!showHeight.get()) return;
+        Font font = mc.font;
+        double ex = proj.eyeX(), ez = proj.eyeZ();
+        for (long key : cells) {
+            int[] yr = SkyLightTracker.yRange(tracker.sectionMask(key), minSec);
+            if (yr == null) continue;
+            double cx = ChunkPos.getX(key) * 16.0 + 8, cz = ChunkPos.getZ(key) * 16.0 + 8;
+            double dx = cx - ex, dz = cz - ez;
+            if (dx * dx + dz * dz > 128 * 128) continue;
+            // Schild an der Platte oder am Hoehenrahmen – je nachdem, was naeher an der Kamera liegt
+            double frameTop = yr[1] + 1.8, plateY = PLATE_Y1 + 0.8;
+            double labelY = Math.abs(proj.eyeY() - plateY) <= Math.abs(proj.eyeY() - frameTop) ? plateY : frameTop;
+            float[] sp = proj.toGui(cx, labelY, cz);
+            if (!proj.onScreen(sp, 30)) continue;
+            long[] src = sources.get(key);
+            String t = "Base · Y " + yr[0] + " bis " + yr[1]
+                    + (src != null && src.length > 0 ? " · " + src.length + (src.length == 1 ? " Licht" : " Lichter") : "");
+            int w = font.width(t) + 8;
+            Draw.card(g, (int) sp[0] - w / 2, (int) sp[1] - 7, w, 13, 4f,
+                    Theme.withAlpha(Theme.CARD_DARK, 0.85f), Theme.withAlpha(Theme.BAD, 0.8f));
+            g.drawString(font, t, (int) sp[0] - w / 2 + 4, (int) sp[1] - 4, Theme.lerp(Theme.BAD, Theme.TEXT, 0.45f), false);
+        }
     }
 
     /** Ziel fuer die Platten-Geometrie (im Spiel der Projector, im Test ein Recorder). */

@@ -1,4 +1,4 @@
-# Obsidian Client – Version 0.10.0
+# Obsidian Client – Version 0.11.0
 
 Fabric-Mod für Minecraft **1.21.11** (Mojang-Mappings).
 Module: Activity Inspector, ESP, Chunk Finder, Freecam, Block ESP, Nametags.
@@ -50,6 +50,25 @@ als Gradle-Projekt und starte den Gradle-Task `build`. Falls die Versionen in
 Im Repo auf **Add file → Upload files**, den Ordner `src` und die Datei `gradle.properties`
 hineinziehen und **Commit changes** klicken. Gleichnamige Dateien werden überschrieben,
 der Build startet automatisch.
+
+## Neu in 0.11.0 – genauer finden, Freecam sieht alles, eigener Name versteckt
+
+**Activity Inspector – Genauigkeit** (neuer Abschnitt, die Erkennung selbst bleibt wie bei maxaddon):
+- **Fundhöhe zeigen:** Chat und Meldung nennen jetzt die Höhe, z. B. „Base erkannt: 4328, -1992 · Y -16 bis -1“.
+  In der Welt erscheint ein roter Rahmen um genau diese 16 Blöcke Höhe, dazu ein Schild „Base · Y … bis …“.
+- **Lichtquellen suchen:** In den auffälligen Sections (und je einer darüber/darunter) wird das Blocklicht
+  nach Fackeln, Laternen usw. abgesucht und gelb markiert – auch wenn der Server die Blöcke versteckt.
+  Lava-Seen und natürliche Leuchtblöcke zählen nicht. Im Chat steht die hellste Quelle mit X Y Z.
+- „Lichtquellen ab“ (Standard 10) legt fest, ab welcher Lichtstärke gesucht wird.
+
+**Freecam – Sicht:**
+- **Alles sehen:** Minecraft hat bisher alles ausgeblendet, was vom Spieler aus verdeckt wirkt – in Stein
+  oder Höhlen sah man fast nichts. Jetzt rendert die Kamera wie im Zuschauermodus (wie bei Meteor).
+- **Nachtsicht:** Höhlen sind hell, solange die Freecam an ist. Der Effekt existiert nur bei dir und
+  verschwindet beim Ausschalten wieder (echte Nachtsicht vom Server wird nicht angefasst).
+
+**Nametags:** neue Einstellung **„Eigenen Namen ausblenden“** (Standard an) – kein Namensschild über
+dir in F5 oder Freecam. Gilt auch, wenn das Nametags-Modul aus ist.
 
 ## Neu in 0.10.0 – Activity Inspector erkennt jetzt wie maxaddon
 

@@ -16,6 +16,8 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.phys.Vec3;
@@ -38,6 +40,13 @@ public class Freecam extends Module {
     private final BoolSetting toggleOnDamage = new BoolSetting("Aus bei Schaden", true);
     private final BoolSetting toggleOnDeath = new BoolSetting("Aus beim Tod", true);
     private final BoolSetting toggleOnWorld = new BoolSetting("Aus bei Weltwechsel", true);
+    private final BoolSetting seeAll = new BoolSetting("Alles sehen (nichts ausblenden)", true);
+    private final BoolSetting nightVision = new BoolSetting("Nachtsicht", true);
+
+    /** Unser lokaler Nachtsicht-Effekt (nur bei dir, der Server weiss davon nichts). */
+    private MobEffectInstance ourNightVision;
+    private boolean cullingChanged;
+    private boolean savedSmartCull = true;
 
     private ArmorStand camera;
     private ClientInput savedInput;
@@ -58,6 +67,11 @@ public class Freecam extends Module {
                 new ActionSetting("Kamera zurück zu dir", "Zurück", this::returnToPlayer))
                 .withNote("Geblockt: Abbauen, Angreifen, Benutzen und Mittelklick – der Server würde das "
                         + "aus der Entfernung sowieso ablehnen."));
+        sections.add(new Section("Sicht", seeAll, nightVision)
+                .withNote("Alles sehen: Minecraft blendet sonst alles aus, was es von deinem Spieler aus für "
+                        + "verdeckt hält – fliegt die Kamera durch Stein oder in Höhlen, sieht man fast nichts. "
+                        + "Mit der Option verhält sich die Kamera wie im Zuschauermodus. Nachtsicht macht Höhlen "
+                        + "hell; der Effekt existiert nur bei dir und wird beim Ausschalten entfernt."));
         sections.add(new Section("Automatisch aus", toggleOnDamage, toggleOnDeath, toggleOnWorld));
     }
 
@@ -73,6 +87,41 @@ public class Freecam extends Module {
     /** Fuer das GameRenderer-Mixin. */
     public boolean hidesHand() {
         return isActive() && hideHand.get();
+    }
+
+    /** Fuer das LevelRenderer-Mixin: wie im Zuschauermodus rendern (Hoehlen-Culling aus)? */
+    public boolean seesEverything() {
+        return isActive() && seeAll.get();
+    }
+
+    private void applyCulling(Minecraft mc, boolean off) {
+        if (off == cullingChanged) return;
+        if (off) {
+            savedSmartCull = mc.smartCull;
+            mc.smartCull = false;
+        } else {
+            mc.smartCull = savedSmartCull;
+        }
+        cullingChanged = off;
+        mc.levelRenderer.needsUpdate();
+    }
+
+    private void applyNightVision(LocalPlayer p, boolean on) {
+        if (p == null) {
+            ourNightVision = null;
+            return;
+        }
+        if (on) {
+            if (ourNightVision != null && p.getEffect(MobEffects.NIGHT_VISION) == ourNightVision) return;
+            if (p.getEffect(MobEffects.NIGHT_VISION) != null) return; // echte Nachtsicht vom Server: nicht anfassen
+            ourNightVision = new MobEffectInstance(MobEffects.NIGHT_VISION, -1, 0, true, false, false);
+            p.forceAddEffect(ourNightVision, null);
+        } else {
+            if (ourNightVision != null && p.getEffect(MobEffects.NIGHT_VISION) == ourNightVision) {
+                p.removeEffectNoUpdate(MobEffects.NIGHT_VISION);
+            }
+            ourNightVision = null;
+        }
     }
 
     @Override
@@ -123,11 +172,15 @@ public class Freecam extends Module {
         savedCameraType = mc.options.getCameraType();
         mc.options.setCameraType(CameraType.FIRST_PERSON);
         mc.setCameraEntity(camera);
+        applyCulling(mc, seeAll.get());
+        applyNightVision(p, nightVision.get());
     }
 
     @Override
     protected void onDisable(Minecraft mc) {
         LocalPlayer p = mc.player;
+        applyCulling(mc, false);
+        applyNightVision(p, false);
         if (p != null) {
             if (savedInput != null) p.input = savedInput;
             p.setYRot(savedYaw);
@@ -202,6 +255,9 @@ public class Freecam extends Module {
 
         // Falls ein anderes Mod die Kamera zurueckgesetzt hat
         if (mc.getCameraEntity() != camera) mc.setCameraEntity(camera);
+        // Einstellungen live umschalten
+        applyCulling(mc, seeAll.get());
+        applyNightVision(p, nightVision.get());
 
         double forward = 0, strafe = 0, vertical = 0;
         if (mc.screen == null) {

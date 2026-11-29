@@ -12,7 +12,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -73,9 +72,12 @@ public final class SkyLightTracker {
     private final Map<Long, Snapshot> snapshots = new HashMap<>();
     private final Set<Long> alerted = new HashSet<>();
 
-    /** Gemerkte Funde: Welt-Schluessel → Chunks (aelteste zuerst), die zuletzt benutzten Welten bleiben. */
-    private final LinkedHashMap<String, LinkedHashSet<Long>> worlds = new LinkedHashMap<>(16, 0.75f, true);
-    private LinkedHashSet<Long> current = null;
+    /**
+     * Gemerkte Funde: Welt-Schluessel → (Chunk → Maske der auffaelligen Sections), aelteste zuerst.
+     * Die zuletzt benutzten Welten bleiben.
+     */
+    private final LinkedHashMap<String, LinkedHashMap<Long, Long>> worlds = new LinkedHashMap<>(16, 0.75f, true);
+    private LinkedHashMap<Long, Long> current = null;
     private ClientLevel lastWorld = null;
 
     // ---------------- Einordnung ----------------
@@ -127,13 +129,19 @@ public final class SkyLightTracker {
 
     /** Wie hasBaseSignal, aber mit der Hoehen-Begrenzung fuer Meldungen. */
     static boolean alertSignal(Snapshot s) {
-        for (int i = 1; i < s.sectionCount + 1; i++) {
+        return signalMask(s) != 0;
+    }
+
+    /** Bit i gesetzt = Section mit Paket-Index i hat die Signatur (Index 1 = unterste Section der Welt). */
+    public static long signalMask(Snapshot s) {
+        long mask = 0;
+        for (int i = 1; i < s.sectionCount + 1 && i < 64; i++) {
             int bottom = (s.bottomSectionY + i - 1) * 16;
             int top = bottom + 15;
             if (top >= ALERT_MIN_Y && bottom <= ALERT_MAX_Y && top < BASE_DETECT_CEILING_Y
-                    && s.sky[i] == SectionState.ZEROED_PRESENT) return true;
+                    && s.sky[i] == SectionState.ZEROED_PRESENT) mask |= 1L << i;
         }
-        return false;
+        return mask;
     }
 
     // ---------------- Pakete annehmen ----------------
@@ -204,10 +212,16 @@ public final class SkyLightTracker {
         for (int i = 0; i < Math.min(in.length, s.sky.length); i++) {
             if (in[i] != null) s.sky[i] = in[i];
         }
+        long mask = signalMask(s);
+        if (mask != 0 && isMarked(key)) {
+            // Schon bekannt: nur die Hoehen-Info aktuell halten
+            current.put(key, current.get(key) | mask);
+            return;
+        }
         if (alerted.contains(key) || isMarked(key)) return;
-        if (!alertSignal(s)) return;
+        if (mask == 0) return;
         alerted.add(key);
-        remember(key);
+        remember(key, mask);
         if (listener != null) listener.onChunkSpotted(p.chunkX(), p.chunkZ());
     }
 
@@ -231,7 +245,7 @@ public final class SkyLightTracker {
             return;
         }
         String key = server + "|" + level.dimension();
-        current = worlds.computeIfAbsent(key, k -> new LinkedHashSet<>());
+        current = worlds.computeIfAbsent(key, k -> new LinkedHashMap<>());
         while (worlds.size() > MAX_WORLDS) {
             Iterator<String> it = worlds.keySet().iterator();
             it.next();
@@ -264,18 +278,15 @@ public final class SkyLightTracker {
         }
     }
 
-    private void remember(long key) {
+    private void remember(long key, long mask) {
         if (current == null) return;
-        if (current.remove(key)) {
-            current.add(key);
-            return;
-        }
-        if (current.size() >= MAX_CHUNKS_PER_WORLD) {
-            Iterator<Long> it = current.iterator();
+        Long old = current.remove(key);
+        if (old == null && current.size() >= MAX_CHUNKS_PER_WORLD) {
+            Iterator<Long> it = current.keySet().iterator();
             it.next();
             it.remove();
         }
-        current.add(key);
+        current.put(key, mask | (old == null ? 0 : old));
     }
 
     /** Alle gemerkten Funde dieses Servers vergessen. */
@@ -287,7 +298,28 @@ public final class SkyLightTracker {
     // ---------------- Abfragen ----------------
 
     public boolean isMarked(long key) {
-        return current != null && current.contains(key);
+        return current != null && current.containsKey(key);
+    }
+
+    /** Alle gemerkten Funde dieses Servers/dieser Dimension. */
+    public java.util.Collection<Long> markedKeys() {
+        return current == null ? java.util.List.of() : current.keySet();
+    }
+
+    /** Maske der auffaelligen Sections eines Chunks (aktueller Stand oder gemerkt), 0 = unbekannt. */
+    public long sectionMask(long key) {
+        Snapshot s = snapshots.get(key);
+        long live = s == null ? 0 : signalMask(s);
+        if (live != 0) return live;
+        Long m = current == null ? null : current.get(key);
+        return m == null ? 0 : m;
+    }
+
+    /** Y-Bereich {unten, oben} der auffaelligen Sections, oder null. */
+    public static int[] yRange(long mask, int minSectionY) {
+        if (mask == 0) return null;
+        int lo = Long.numberOfTrailingZeros(mask), hi = 63 - Long.numberOfLeadingZeros(mask);
+        return new int[] { (minSectionY + lo - 1) * 16, (minSectionY + hi - 1) * 16 + 15 };
     }
 
     public boolean isAlerted(long key) {

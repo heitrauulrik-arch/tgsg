@@ -39,6 +39,7 @@ public class Nametags extends Module {
     private final BoolSetting markInvisible = new BoolSetting("„Unsichtbar“ dazuschreiben", true);
     private final BoolSetting throughWalls = new BoolSetting("Durch Wände", true);
     private final BoolSetting replaceVanilla = new BoolSetting("Normale Namen ausblenden", true);
+    private final BoolSetting hideOwn = new BoolSetting("Eigenen Namen ausblenden", true);
 
     private final BoolSetting distance = new BoolSetting("Abstand", true);
     private final BoolSetting health = new BoolSetting("Leben", true);
@@ -55,10 +56,10 @@ public class Nametags extends Module {
     public Nametags() {
         super("Nametags", "Namen über Spielern – auch unsichtbar und durch Wände.", Icon.TAG, true);
         instance = this;
-        sections.add(new Section("Wer", invisible, markInvisible, throughWalls, replaceVanilla)
+        sections.add(new Section("Wer", invisible, markInvisible, throughWalls, replaceVanilla, hideOwn)
                 .withNote("Mit Unsichtbarkeitstrank zeigt Minecraft keinen Namen mehr – hier schon. "
-                        + "Der Server muss den Spieler aber schicken (sehr weit weg oder hinter Wänden "
-                        + "verstecken manche Server Spieler ganz)."));
+                        + "Der Server muss den Spieler aber schicken. Eigenen Namen ausblenden: kein Namensschild "
+                        + "über dir in F5 oder Freecam (z. B. für Aufnahmen) – gilt auch, wenn Nametags aus ist."));
         sections.add(new Section("Anzeige", distance, health, healthStyle, ping, heldItem, size, background));
         sections.add(new Section("Ausrüstung", equipment, durability, equipRange)
                 .withNote("Zeigt über dem Namen Haupthand, Rüstung und Nebenhand – wie bei Meteor. "
@@ -68,8 +69,9 @@ public class Nametags extends Module {
     /** Fuer das Mixin: Minecrafts eigenes Namensschild bei Spielern ausblenden? */
     public static boolean hideVanilla(Entity e) {
         Nametags n = instance;
-        return n != null && n.isEnabled() && n.replaceVanilla.get() && e instanceof Player
-                && e != Minecraft.getInstance().player;
+        if (n == null) return false;
+        if (e == Minecraft.getInstance().player) return n.hideOwn.get();
+        return n.isEnabled() && n.replaceVanilla.get() && e instanceof Player;
     }
 
     @Override

@@ -8,6 +8,7 @@
     "ClientPacketListenerMixin",
     "EntityMixin",
     "GameRendererMixin",
+    "LevelRendererMixin",
     "LivingEntityRendererMixin",
     "MinecraftMixin",
     "ProjectionBufferMixin"
